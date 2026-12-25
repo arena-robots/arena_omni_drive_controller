@@ -13,6 +13,7 @@
 #include "controller_interface/controller_interface.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "hardware_interface/handle.hpp"
+#include "hardware_interface/hardware_info.hpp"
 #include "hardware_interface/loaned_command_interface.hpp"
 #include "hardware_interface/loaned_state_interface.hpp"
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
@@ -93,10 +94,12 @@ protected:
     wheel_cmd_handles_.clear();
     wheel_state_handles_.clear();
     for (std::size_t i = 0; i < n; ++i) {
-      wheel_cmd_handles_.emplace_back(
-        geom_.joints[i], hardware_interface::HW_IF_VELOCITY, &wheel_cmd_vals_[i]);
-      wheel_state_handles_.emplace_back(
-        geom_.joints[i], hardware_interface::HW_IF_VELOCITY, &wheel_state_vals_[i]);
+      wheel_cmd_handles_.push_back(
+        std::make_shared<hardware_interface::CommandInterface>(
+          Describe(geom_.joints[i], hardware_interface::HW_IF_VELOCITY)));
+      wheel_state_handles_.push_back(
+        std::make_shared<hardware_interface::StateInterface>(
+          Describe(geom_.joints[i], hardware_interface::HW_IF_VELOCITY)));
     }
   }
 
@@ -181,16 +184,54 @@ protected:
 
     const rclcpp::Time t0 = controller_->get_node()->now();
     const rclcpp::Duration dt = rclcpp::Duration::from_seconds(0.02);
-    EXPECT_EQ(controller_->update(t0, dt), controller_interface::return_type::OK);
+    EXPECT_EQ(Update(t0, dt), controller_interface::return_type::OK);
     return wheel_cmd_vals_;
+  }
+
+  static hardware_interface::InterfaceDescription Describe(
+    const std::string & joint, const std::string & interface)
+  {
+    hardware_interface::InterfaceInfo info;
+    info.name = interface;
+    info.initial_value = "0.0";
+    return hardware_interface::InterfaceDescription(joint, info);
+  }
+
+  static void Write(
+    const std::vector<hardware_interface::StateInterface::SharedPtr> & handles,
+    const std::vector<double> & values)
+  {
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+      ASSERT_TRUE(handles[i]->set_value(values[i]));
+    }
+  }
+
+  static void Read(
+    const std::vector<hardware_interface::CommandInterface::SharedPtr> & handles,
+    std::vector<double> & values)
+  {
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+      const auto value = handles[i]->get_optional<double>();
+      ASSERT_TRUE(value.has_value());
+      values[i] = *value;
+    }
+  }
+
+  controller_interface::return_type Update(
+    const rclcpp::Time & time, const rclcpp::Duration & period)
+  {
+    Write(wheel_state_handles_, wheel_state_vals_);
+    const auto result = controller_->update(time, period);
+    Read(wheel_cmd_handles_, wheel_cmd_vals_);
+    return result;
   }
 
   Geometry geom_;
   std::shared_ptr<arena_omni_drive_controller::OmniDriveController> controller_;
   std::vector<double> wheel_cmd_vals_;
   std::vector<double> wheel_state_vals_;
-  std::vector<hardware_interface::CommandInterface> wheel_cmd_handles_;
-  std::vector<hardware_interface::StateInterface> wheel_state_handles_;
+  std::vector<hardware_interface::CommandInterface::SharedPtr> wheel_cmd_handles_;
+  std::vector<hardware_interface::StateInterface::SharedPtr> wheel_state_handles_;
 };
 
 // 3-omni IK: per-wheel speed = (cos theta_i*vx + sin theta_i*vy + (x sin - y cos)*wz) / R.
@@ -238,7 +279,7 @@ TEST_F(OmniControllerTest, ThreeOmniRoundtripOdom)
 
   const rclcpp::Time t0 = controller_->get_node()->now();
   const rclcpp::Duration dt = rclcpp::Duration::from_seconds(0.02);
-  EXPECT_EQ(controller_->update(t0, dt), controller_interface::return_type::OK);
+  EXPECT_EQ(Update(t0, dt), controller_interface::return_type::OK);
 
   for (int i = 0; i < 50 && !received; ++i) {
     rclcpp::spin_some(sub_node);
@@ -300,7 +341,7 @@ TEST_F(OmniControllerTest, ZeroAfterTimeout)
   const rclcpp::Time start = controller_->get_node()->now();
   const rclcpp::Time late = start + rclcpp::Duration::from_seconds(10.0);
   const rclcpp::Duration dt = rclcpp::Duration::from_seconds(0.02);
-  EXPECT_EQ(controller_->update(late, dt), controller_interface::return_type::OK);
+  EXPECT_EQ(Update(late, dt), controller_interface::return_type::OK);
   for (auto v : wheel_cmd_vals_) {
     EXPECT_NEAR(v, 0.0, kTolerance);
                                                                   }
@@ -353,7 +394,7 @@ TEST_F(OmniControllerTest, AccelerationLimitRampsForwardCommand)
   const auto first = CommandTwist(0.5, 0.0, 0.0);
   const rclcpp::Time t1 = controller_->get_node()->now();
   const rclcpp::Duration dt = rclcpp::Duration::from_seconds(0.02);
-  EXPECT_EQ(controller_->update(t1, dt), controller_interface::return_type::OK);
+  EXPECT_EQ(Update(t1, dt), controller_interface::return_type::OK);
   for (std::size_t i = 0; i < first.size(); ++i) {
     EXPECT_NEAR(first[i], std::cos(geom_.theta[i]) * 0.02 / geom_.radius, kTolerance)
       << "wheel[" << i << "]";
